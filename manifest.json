@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "mst.agent-launchers",
   "name": "AI Agent Launchers",
-  "version": "1.9.1",
+  "version": "1.11.0",
   "author": "mstio",
   "license": "MIT",
-  "description": "Launch and resume Claude Code, parallel Codex accounts and Agy from one bar icon. Browse, search and preview sessions across agents; shared Codex transcripts appear once with account selection. Local quota tooltips. English or German.",
+  "description": "Launch and resume Claude Code, parallel Codex accounts and Agy from one bar icon. Reopen the sessions open at shutdown with one click after a reboot. Browse, search and preview sessions across agents; shared Codex transcripts appear once with account selection. Local quota tooltips. English or German.",
   "kinds": [
     "bar-widget"
   ],

@@ -6,6 +6,7 @@ One icon in the Omarchy bar for **Claude Code**, **Codex** and **Agy / Antigravi
 
 - **Launch and resume** each agent from a small context menu.
 - **Running and recent sessions** per agent, with title, state and folder.
+- **Restore after a reboot** (Claude, Codex): one click reopens the sessions that were open when the machine shut down.
 - **Parallel Codex accounts**: separate launch/resume entries for the accounts already registered in Omarchy, with account labels in the session window.
 - **All sessions …** opens a floating window with every session of every agent found on the machine: agent choice, filter, preview, search in the conversation content, and fork for a follow-up question (Claude).
 - **Quota at a glance** in the tooltip, read from local usage records only.
@@ -67,6 +68,7 @@ omarchy plugin remove mst.agent-launchers
 | Row | Effect |
 |---|---|
 | Claude / Codex / Agy | start the chosen agent in `~/Work` (or home); Codex shows one row per registered account and pins the chosen login, with optional local workspace/launcher overrides |
+| Restore last sessions (n) | only after a reboot: resume every Claude and Codex session that was open at shutdown, each in its own terminal and folder (see below) |
 | Resume … ▸ | expand the sessions of that agent (one agent at a time) |
 | All sessions … | open the window described below |
 
@@ -74,6 +76,14 @@ Under **Resume … ▸** you get first *Last session in ~/Work* (`claude --conti
 
 - Running session (Claude, Codex) → its window is focused, no second client on the same transcript; if its window cannot be found, you get a notification instead (see [Troubleshooting](#troubleshooting)).
 - Older session → resumed in its own folder: `claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`.
+
+### Restore last sessions
+
+Neither Claude nor Codex keeps a record of which sessions were open when the machine went down. So the 60 s status run also notes the sessions that are open right now (Claude: its own `sessions/*.json` with a live process; Codex: rollout files held open by a `codex` process, with the account taken from that process's `CODEX_HOME`). It writes `~/.local/state/agent-launchers/open-sessions.json` (0600) only when that set changes, and keeps the last six states with their time.
+
+After a reboot the menu offers the sessions from the last state taken at least 15 s before the previous boot's last journal entry (`journalctl --list-boots`); Omarchy closes all windows right before shutting down, and the margin skips that. One click resumes them, at most 10, each in its own terminal and folder. A session drops out of the list once it runs again or its transcript has been written to since the reboot, so it is never started twice.
+
+Limits: a session opened less than a minute before shutdown can be missed, and one closed in that last minute can still be offered. After a crash or power loss, the last state before it is used. Agy and the agents of the session window are not covered, as their running sessions cannot be detected.
 
 A small **•** on the icon means at least one agent has a resumable session in `~/Work`; resume rows with a detected session carry a **•**, the others are dimmed (still clickable).
 
@@ -187,6 +197,7 @@ The plugin only **reads**, and only these files:
 | Experimental agents | `~/.copilot/session-state/*/events.jsonl` and `history-session-state/*.json`, `~/.pi/agent/sessions/**/*.jsonl`, `~/.gemini/tmp/*/chats/session-*.json(l)` and `.project_root`, `~/.grok/sessions/*/*/summary.json` and `subagents/*/meta.json` (or below `$GROK_HOME`); event logs only their first lines, JSON files up to 2 MB (Gemini's older single-file form up to 20 MB) | window |
 | Codex account configuration | `~/.local/state/omarchy/agents/accounts/codex.json` (only IDs, labels and expected home paths), optional `~/.config/agent-launchers/codex-accounts.json` | menu, window, status |
 | Running agents | `/proc`: which agent process runs and which window it belongs to | menu, window |
+| Open sessions (restore) | `~/.claude/sessions/*.json`, `/proc/<pid>/fd` and `/proc/<pid>/environ` (only `CODEX_HOME`) of `codex` processes, the first line of their rollout file, `journalctl --list-boots` (only boot ids and times); writes `~/.local/state/agent-launchers/open-sessions.json` (0600: session ids and folders) | status, every 60 s; menu |
 | Quota | the usage files above; JSON files named after Agy (`*agy*`, `*antigravity*`, `*gemini*`, never `*token*`, `*auth*`, `*oauth*`, `*credential*`) below `~/.local/state/omarchy` and `~/.cache/omarchy` | tooltip, every 60 s |
 
 - **No network, no service.** The session lists are read only when you open the menu (~0.5 s) or the window. Never the `.key` files next to the session files.

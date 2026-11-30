@@ -455,8 +455,8 @@ def agy_quota() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Sessions list (only with --sessions, i.e. when the menu opens; never in the
-# 60 s status timer). Reads metadata files, /proc and `hyprctl clients` once.
+# Sessions list (only with --sessions, i.e. when the menu opens; the 60 s
+# status timer only records which sessions are open, see below). Reads metadata files, /proc and `hyprctl clients` once.
 SESSION_DAYS = 14
 SESSION_LIMIT = 6
 # Automatische Claude-Titel ohne Aussage (Sitzung begann mit einem Bild o. Ae.)
@@ -738,6 +738,196 @@ def sessions() -> list[dict]:
     return items
 
 
+
+# ---------------------------------------------------------------------------
+# Restore after a reboot. Claude and Codex delete or leave no trace of "was
+# open" when the machine shuts down, so the 60 s status run keeps a small
+# record of the sessions open right now ($XDG_STATE_HOME/agent-launchers/
+# open-sessions.json, 0600, written only when the set changes). After a
+# reboot the last record taken at least RESTORE_MARGIN seconds before the
+# previous boot's last journal entry is offered once per session; Omarchy
+# closes all windows right before shutdown, which the margin skips.
+RESTORE_STATE = STATE_HOME / "agent-launchers" / "open-sessions.json"
+RESTORE_LIMIT = 10
+RESTORE_MARGIN = 15
+RESTORE_KEEP = 6
+
+
+def boot_id() -> str:
+    try:
+        return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    except OSError:
+        return ""
+
+
+def boot_time() -> float:
+    try:
+        for line in pathlib.Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def boot_end(boot: str) -> float | None:
+    """Time of the last journal entry of an earlier boot (None if unknown)."""
+    try:
+        out = subprocess.run(["journalctl", "--list-boots", "-o", "json", "--no-pager"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for entry in json.loads(out or "[]"):
+            if isinstance(entry, dict) and str(entry.get("boot_id", "")).replace("-", "") == boot:
+                return float(entry["last_entry"]) / 1e6
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def codex_profile_of(pid: int, profiles: list[dict]) -> dict | None:
+    """The account a running Codex was started with (its CODEX_HOME)."""
+    home = ""
+    try:
+        for var in pathlib.Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+            if var.startswith(b"CODEX_HOME="):
+                home = var[11:].decode("utf-8", "replace")
+    except OSError:
+        pass
+    for p in profiles:
+        if home and os.path.realpath(home) == os.path.realpath(p["home"]):
+            return p
+    return next((p for p in profiles if p["primary"]), None) if not home else None
+
+
+def open_sessions() -> list[dict]:
+    """Claude and Codex sessions open right now: agent, account, id, folder."""
+    out: list[dict] = []
+    config_dir = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")).expanduser()
+    for f in (config_dir / "sessions").glob("*.json"):
+        d = read_json(f)
+        if not isinstance(d, dict) or d.get("kind") != "interactive":
+            continue
+        sid, cwd, pid = str(d.get("sessionId") or ""), str(d.get("cwd") or ""), d.get("pid")
+        if SAFE_ID.fullmatch(sid) and cwd and isinstance(pid, int) and pathlib.Path(f"/proc/{pid}").exists():
+            out.append({"agent": "claude", "account": "", "id": sid, "cwd": cwd})
+    open_by = codex_open_files()
+    if open_by:
+        try:
+            profiles = codex_accounts()
+        except (OSError, ValueError, TypeError):
+            profiles = []
+        for path, pid in open_by.items():
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    meta = (json.loads(fh.readline()) or {}).get("payload") or {}
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            sid, cwd = str(meta.get("id") or ""), str(meta.get("cwd") or "")
+            profile = codex_profile_of(pid, profiles)
+            if (SAFE_ID.fullmatch(sid) and cwd and profile is not None
+                    and meta.get("thread_source", "user") == "user"):
+                out.append({"agent": "codex", "account": profile["id"], "id": sid, "cwd": cwd, "file": path})
+    out.sort(key=lambda i: (i["agent"], i["account"], i["id"]))
+    return out
+
+
+def write_private_json(path: pathlib.Path, data: Any) -> None:
+    import tempfile
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".open-sessions-")  # 0600, O_EXCL
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def pick_previous(states: list, end: float | None) -> list:
+    """Open sessions of the record taken RESTORE_MARGIN s before shutdown."""
+    good = [s for s in states if isinstance(s, dict) and isinstance(s.get("open"), list)
+            and isinstance(s.get("at"), (int, float))]
+    if end is not None:
+        good = [s for s in good if s["at"] <= end - RESTORE_MARGIN]
+    return good[-1]["open"] if good else []
+
+
+def record_open_sessions(now: float | None = None) -> None:
+    """Called by the 60 s status run; writes only when something changed."""
+    now = time.time() if now is None else now
+    boot = boot_id()
+    if not boot:
+        return
+    state = read_json(RESTORE_STATE)
+    state = state if isinstance(state, dict) else {}
+    changed = False
+    if state.get("boot") != boot:
+        old = str(state.get("boot") or "")
+        states = state.get("states") if isinstance(state.get("states"), list) else []
+        previous = pick_previous(states, boot_end(old)) if old else []
+        state = {"version": 1, "boot": boot, "states": [], "previous": previous}
+        changed = True
+    current = open_sessions()
+    states = state["states"] if isinstance(state.get("states"), list) else []
+    if not states or not isinstance(states[-1], dict) or states[-1].get("open") != current:
+        states.append({"at": now, "open": current})
+        state["states"] = states[-RESTORE_KEEP:]
+        changed = True
+    if changed:
+        write_private_json(RESTORE_STATE, state)
+
+
+def restore_candidates() -> list[dict]:
+    """Sessions open before the last shutdown, not running and not used since."""
+    state = read_json(RESTORE_STATE)
+    if not isinstance(state, dict) or state.get("boot") != boot_id():
+        return []
+    previous = state.get("previous") if isinstance(state.get("previous"), list) else []
+    if not previous:
+        return []
+    running = {(i["agent"], i["id"]) for i in open_sessions()}
+    since = boot_time()
+    config_dir = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")).expanduser()
+    try:
+        profiles = {p["id"]: p for p in codex_accounts()}
+    except (OSError, ValueError, TypeError):
+        profiles = {}
+    out, seen = [], set()
+    for item in previous:
+        if not isinstance(item, dict):
+            continue
+        agent, sid, cwd = item.get("agent"), str(item.get("id") or ""), str(item.get("cwd") or "")
+        account = str(item.get("account") or "")
+        if (agent, sid) in seen or (agent, sid) in running or not SAFE_ID.fullmatch(sid):
+            continue
+        folder = pathlib.Path(cwd)
+        if (not folder.is_absolute() or cwd.startswith("/tmp/") or not folder.is_dir()
+                or not (cwd == str(HOME) or cwd.startswith(str(HOME) + "/"))):
+            continue
+        if agent == "claude":
+            files = list((config_dir / "projects").glob(f"*/{sid}.jsonl"))
+            command = launch(cwd, f"claude --resume {sid}")
+            label = "Claude"
+        elif agent == "codex" and account in profiles:
+            file = str(item.get("file") or "")
+            files = [pathlib.Path(file)] if file.endswith(".jsonl") and "/rollout-" in file else []
+            command = launch(cwd, shlex.join(_codex_command(profiles[account], "resume", sid)))
+            label = profiles[account]["display"]
+        else:
+            continue
+        try:
+            if not files or max(f.stat().st_mtime for f in files) > since:
+                continue  # transcript gone, or already resumed during this boot
+        except OSError:
+            continue
+        seen.add((agent, sid))
+        out.append({"agent": agent, "label": label, "id": sid, "cwd": short_path(cwd), "command": command})
+    return out[:RESTORE_LIMIT]
+
+
 def tooltip(name: str, resumable: bool, quota_lines: list[str]) -> str:
     lines = [name, tr(f"Sitzung in ~/Work: {'fortsetzbar' if resumable else 'keine gespeicherte Sitzung erkannt'}",
                       f"Session in ~/Work: {'resumable' if resumable else 'no saved session found'}")]
@@ -763,8 +953,17 @@ def main() -> int:
         codex_error = re.sub(r"\s+", " ", CTRL.sub("", str(exc)))[:240]
         codex = {"resumable": False, "tooltip": "Codex\n" + codex_error}
     if "--sessions" in args:
-        print(json.dumps({"sessions": sessions(), "codexAccounts": accounts, "codexError": codex_error}, ensure_ascii=False))
+        try:
+            restore = restore_candidates()
+        except Exception:  # Wiederherstellen ist ein Zusatz, nie ein Grund fuer ein leeres Menue
+            restore = []
+        print(json.dumps({"sessions": sessions(), "restore": restore, "codexAccounts": accounts,
+                          "codexError": codex_error}, ensure_ascii=False))
         return 0
+    try:
+        record_open_sessions()
+    except Exception:  # nie die Statusanzeige verhindern
+        pass
     a_resume = agy_resumable()
     cl_resume = claude_resumable()
     result = {

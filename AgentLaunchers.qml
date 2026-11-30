@@ -43,6 +43,8 @@ Item {
     // Recent and running sessions of all agents (bin/agent-launcher-status
     // --sessions), read only when the menu opens.
     property var sessionList: []
+    // Sessions open before the last shutdown (bin/agent-launcher-status --sessions).
+    property var restoreList: []
     property var codexAccounts: []
     property bool sessionsLoading: false
     property string expandedAgent: ""
@@ -94,11 +96,17 @@ Item {
     }
 
     function menuRows() {
-        var rows = [
+        var rows = []
+        if (restoreList.length > 0) {
+            rows.push({ label: t("Letzte Sitzungen wiederherstellen (" + restoreList.length + ")",
+                                 "Restore last sessions (" + restoreList.length + ")"), restore: true })
+            rows.push({ separator: true })
+        }
+        rows = rows.concat([
             { label: "Claude", agent: "claude", resume: false },
             { label: t("Claude fortsetzen", "Resume Claude"), agent: "claude", resume: true },
             { separator: true }
-        ]
+        ])
         for (var i = 0; i < codexAccounts.length; i++) {
             var p = codexAccounts[i]
             rows.push({ label: p.label, agent: "codex", account: p.id, resume: false })
@@ -130,6 +138,21 @@ Item {
                                                               "This session is already open, but its window was not found.") + "'")
         else if (item.command)
             bar.run(String(item.command))
+    }
+
+    // Nach einem Neustart: alle Sitzungen, die beim Herunterfahren offen waren,
+    // je in einem eigenen Terminal fortsetzen (Liste und Befehle aus
+    // agent-launcher-status, geprueft auf Ordner und Sitzungskennung).
+    function restoreSessions() {
+        var items = restoreList
+        restoreList = []
+        menuOpen = false
+        expandedAgent = ""
+        if (!bar)
+            return
+        for (var i = 0; i < items.length; i++)
+            if (items[i].command)
+                bar.run(String(items[i].command))
     }
 
     // "Alle Sitzungen …": eigenes schwebendes Fenster mit Agentenwahl, Suche, Vorschau,
@@ -223,15 +246,18 @@ Item {
             root.sessionsLoading = false
             if (exitCode !== 0) {
                 root.sessionList = []
+                root.restoreList = []
                 root.applyCodexState({ codexError: root.t("Sitzungen konnten nicht gelesen werden", "Could not read sessions") })
                 return
             }
             try {
                 var data = JSON.parse(String(sessionsStdout.text || "{}"))
                 root.sessionList = data.sessions || []
+                root.restoreList = data.restore || []
                 root.applyCodexState(data)
             } catch (e) {
                 root.sessionList = []
+                root.restoreList = []
                 root.applyCodexState({ codexError: root.t("Sitzungen konnten nicht gelesen werden", "Could not read sessions") })
             }
         }
@@ -417,7 +443,9 @@ Item {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
-                                if (menuRow.modelData.browse === true)
+                                if (menuRow.modelData.restore === true)
+                                    root.restoreSessions()
+                                else if (menuRow.modelData.browse === true)
                                     root.openBrowser()
                                 else if (menuRow.isResume)
                                     root.expandedAgent = menuRow.expanded ? "" : menuRow.rowKey
