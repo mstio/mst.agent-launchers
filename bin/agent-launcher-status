@@ -798,6 +798,46 @@ def codex_profile_of(pid: int, profiles: list[dict]) -> dict | None:
     return next((p for p in profiles if p["primary"]), None) if not home else None
 
 
+def proc_start(pid: int) -> str | None:
+    """Start time of a process (field 22 of /proc/<pid>/stat), None if gone.
+    Guards against stale sessions/<pid>.json whose pid now belongs to another process."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def claude_resumed_processes(proc_root: str = "/proc") -> list[dict]:
+    """Own running claude processes started with --resume <id> (id and cwd from /proc)."""
+    out: list[dict] = []
+    uid = os.getuid()
+    for proc in pathlib.Path(proc_root).iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != uid or (proc / "comm").read_text().strip() != "claude":
+                continue
+            if os.path.basename(os.readlink(proc / "exe")) != "claude":
+                continue
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+            cwd = os.readlink(proc / "cwd")
+        except OSError:
+            continue
+        args = [a.decode("utf-8", "replace") for a in argv[1:]]
+        sid = ""
+        for i, a in enumerate(args):
+            if a in ("--resume", "-r") and i + 1 < len(args):
+                sid = args[i + 1]
+                break
+            if a.startswith("--resume="):
+                sid = a.split("=", 1)[1]
+                break
+        if SAFE_ID.fullmatch(sid) and os.path.isabs(cwd):
+            out.append({"agent": "claude", "account": "", "id": sid, "cwd": cwd})
+    return out
+
+
 def open_sessions() -> list[dict]:
     """Claude and Codex sessions open right now: agent, account, id, folder."""
     out: list[dict] = []
@@ -807,8 +847,17 @@ def open_sessions() -> list[dict]:
         if not isinstance(d, dict) or d.get("kind") != "interactive":
             continue
         sid, cwd, pid = str(d.get("sessionId") or ""), str(d.get("cwd") or ""), d.get("pid")
-        if SAFE_ID.fullmatch(sid) and cwd and isinstance(pid, int) and pathlib.Path(f"/proc/{pid}").exists():
+        if (SAFE_ID.fullmatch(sid) and cwd and isinstance(pid, int) and pid > 0
+                and proc_start(pid) is not None
+                and str(d.get("procStart") or proc_start(pid)) == proc_start(pid)):
             out.append({"agent": "claude", "account": "", "id": sid, "cwd": cwd})
+    # "claude --resume <id>" writes sessions/<pid>.json only after the first
+    # input; a resumed but untouched window would otherwise be forgotten.
+    known = {i["id"] for i in out}
+    for item in claude_resumed_processes():
+        if item["id"] not in known:
+            known.add(item["id"])
+            out.append(item)
     open_by = codex_open_files()
     if open_by:
         try:

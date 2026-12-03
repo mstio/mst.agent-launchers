@@ -185,5 +185,65 @@ class OffeneSitzungenTest(unittest.TestCase):
             shutil.rmtree(home, ignore_errors=True)
 
 
+
+class OffeneSitzungenTest(unittest.TestCase):
+    """open_sessions: fortgesetzte Fenster ohne sessions/<pid>.json, veraltete pid-Dateien."""
+
+    def setUp(self):
+        self.home = temp_home()
+        self.env = mock.patch.dict(os.environ, {"HOME": self.home, "CLAUDE_CONFIG_DIR": os.path.join(self.home, ".claude")})
+        self.env.start()
+        self.m = lade(self.home)
+        self.m.codex_open_files = lambda: {}
+        self.proc = Path(self.home, "proc")
+        self.work = Path(self.home, "Work")
+        self.work.mkdir()
+        (Path(self.home) / ".claude/sessions").mkdir(parents=True)
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def prozess(self, pid, comm, argv, exe_name=None):
+        d = self.proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        os.symlink(f"/usr/lib/claude-code/{exe_name or comm}", d / "exe")
+        os.symlink(str(self.work), d / "cwd")
+
+    def test_fortgesetzt_ohne_registrierung(self):
+        self.prozess(101, "claude", ["/usr/lib/claude-code/claude", "--resume", ID_A])
+        self.prozess(102, "claude", ["claude", f"--resume={ID_B}"])
+        self.prozess(103, "alacritty", ["alacritty", "-e", "claude", "--resume", ID_X], exe_name="alacritty")
+        self.prozess(104, "claude", ["claude"])  # neue Sitzung: keine Id
+        self.prozess(105, "claude", ["claude", "--resume", "-x;rm"])  # keine gueltige Id
+        ids = sorted(i["id"] for i in self.m.claude_resumed_processes(str(self.proc)))
+        self.assertEqual(ids, sorted([ID_A, ID_B]))
+
+    def test_veraltete_pid_datei(self):
+        pid = os.getpid()
+        start = self.m.proc_start(pid)
+        self.assertIsNotNone(start)
+        self.m.claude_resumed_processes = lambda: []
+        reg = Path(self.home, ".claude/sessions")
+        for name, sid, ps in (("a", ID_A, start), ("b", ID_B, "1"), ("x", ID_X, None)):
+            d = {"pid": pid, "sessionId": sid, "cwd": str(self.work), "kind": "interactive"}
+            if ps is not None:
+                d["procStart"] = ps
+            (reg / f"{name}.json").write_text(json.dumps(d))
+        ids = sorted(i["id"] for i in self.m.open_sessions())
+        self.assertEqual(ids, sorted([ID_A, ID_X]))  # B: pid gehoert inzwischen einem anderen Prozess
+
+    def test_keine_doppelten(self):
+        pid = os.getpid()
+        (Path(self.home, ".claude/sessions") / "a.json").write_text(json.dumps(
+            {"pid": pid, "sessionId": ID_A, "cwd": str(self.work), "kind": "interactive",
+             "procStart": self.m.proc_start(pid)}))
+        self.m.claude_resumed_processes = lambda: [{"agent": "claude", "account": "", "id": ID_A, "cwd": str(self.work)},
+                                                   {"agent": "claude", "account": "", "id": ID_B, "cwd": str(self.work)}]
+        self.assertEqual(sorted(i["id"] for i in self.m.open_sessions()), sorted([ID_A, ID_B]))
+
+
 if __name__ == "__main__":
     unittest.main()
